@@ -2810,8 +2810,6 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
                                               fourccToName(STATE.drmFormat), fourccToName(params.format)));
             data.outputState.drmFormat = params.format;
             formatMismatch             = true;
-            // TODO: reject if tearing? We will miss a frame event!
-            flags &= ~DRM_MODE_PAGE_FLIP_ASYNC; // we cannot modeset with async pf
         }
     }
 
@@ -2833,7 +2831,7 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
 
     data.blocking  = BLOCKING || formatMismatch;
     data.modeset   = NEEDS_RECONFIG || lastCommitNoBuffer || formatMismatch;
-    data.flags     = flags;
+    data.flags     = data.modeset ? flags & ~DRM_MODE_PAGE_FLIP_ASYNC : flags;
     data.test      = onlyTest;
     data.enabled   = STATE.enabled;
     data.committed = COMMITTED;
