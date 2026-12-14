@@ -11,7 +11,7 @@
 #include <format>
 #include <hyprutils/math/Mat3x3.hpp>
 #include <hyprutils/memory/Atomic.hpp>
-#include <hyprutils/string/VarList.hpp>
+#include <hyprutils/string/VarList2.hpp>
 #include <chrono>
 #include <thread>
 #include <deque>
@@ -95,7 +95,8 @@ static int gpuNumBuiltinPanels(const SP<CSessionDevice> gpu) {
         if (!drmConn)
             continue;
 
-        if (drmConn->connection == DRM_MODE_CONNECTED &&
+        // some firmware exposes connected ghost panels without modes
+        if (drmConn->connection == DRM_MODE_CONNECTED && drmConn->count_modes > 0 &&
             (drmConn->connector_type == DRM_MODE_CONNECTOR_LVDS || drmConn->connector_type == DRM_MODE_CONNECTOR_eDP || drmConn->connector_type == DRM_MODE_CONNECTOR_DSI))
             num++;
 
@@ -105,6 +106,75 @@ static int gpuNumBuiltinPanels(const SP<CSessionDevice> gpu) {
     drmModeFreeResources(resources);
 
     return num;
+}
+
+// the CRTC KMS has the connector bound to. Atomic only, legacy has no CRTC_ID prop.
+static std::optional<uint32_t> kmsCRTCID(int fd, SP<SDRMConnector> conn) {
+    uint64_t value = 0;
+    if (!conn->props.values.crtc_id || !getDRMProp(fd, conn->id, conn->props.values.crtc_id, &value))
+        return std::nullopt;
+
+    return sc<uint32_t>(value);
+}
+
+static std::vector<uint8_t> readEDID(int fd, SP<SDRMConnector> conn) {
+    size_t               len  = 0;
+    uint8_t*             data = sc<uint8_t*>(getDRMPropBlob(fd, conn->id, conn->props.values.edid, &len));
+
+    std::vector<uint8_t> edid{data, data + len};
+    free(data);
+
+    return edid;
+}
+
+// cursor planes can't scan out buffers with an implicit modifier, and the buffer may be gone already
+static bool isUsableCursorFB(SP<CDRMFB> fb) {
+    if (!fb || fb->dead)
+        return false;
+
+    const auto BUFFER = fb->buffer.lock();
+    return BUFFER && BUFFER->dmabuf().modifier != DRM_FORMAT_MOD_INVALID;
+}
+
+// whether a plane advertises the buffer's format and modifier. Implicit modifiers are left for the kernel to judge.
+static bool planeTakesBuffer(SP<SDRMPlane> plane, SP<IBuffer> buffer) {
+    if (!plane || !buffer)
+        return true;
+
+    const auto ATTRS = buffer->dmabuf();
+    if (!ATTRS.success || ATTRS.modifier == DRM_FORMAT_MOD_INVALID)
+        return true;
+
+    return std::ranges::any_of(plane->formats, [&ATTRS](const auto& f) { return f.drmFormat == ATTRS.format && std::ranges::contains(f.modifiers, ATTRS.modifier); });
+}
+
+static std::string canonicalDevicePath(SP<CBackend> backend, const std::string& path) {
+    std::error_code ec;
+    auto            canonicalFilePath = std::filesystem::canonical(path, ec);
+
+    // TODO: Verify that the path is a valid DRM device. (https://gitlab.freedesktop.org/wlroots/wlroots/-/blob/master/backend/session/session.c?ref_type=heads#L369-387)
+    if (ec) {
+        backend->log(AQ_LOG_ERROR, std::format("drm: Failed to canonicalize path {}", path));
+        return path;
+    }
+
+    return canonicalFilePath.string();
+}
+
+// canonicalized AQ_DRM_DEVICES, nullopt if unset. Escape a literal ':' (e.g. in by-path names) with '\:'
+static std::optional<std::vector<std::string>> explicitDRMDevices(SP<CBackend> backend) {
+    const auto EXPLICIT_GPUS = getenv("AQ_DRM_DEVICES");
+    if (!EXPLICIT_GPUS)
+        return std::nullopt;
+
+    backend->log(AQ_LOG_DEBUG, std::format("drm: Explicit device list {}", EXPLICIT_GPUS));
+
+    std::vector<std::string> result;
+    for (auto const& d : Hyprutils::String::CVarList2(EXPLICIT_GPUS, 0, ':', true, true)) {
+        result.emplace_back(canonicalDevicePath(backend, std::string{d}));
+    }
+
+    return result;
 }
 
 static std::vector<SP<CSessionDevice>> scanGPUs(SP<CBackend> backend) {
@@ -162,7 +232,7 @@ static std::vector<SP<CSessionDevice>> scanGPUs(SP<CBackend> backend) {
 
         auto sessionDevice = CSessionDevice::openIfKMS(backend->session, udev_device_get_devnode(device));
         if (!sessionDevice) {
-            backend->log(AQ_LOG_ERROR, std::format("drm: Skipping device {}, not a KMS device", path ? path : "unknown"));
+            backend->log(AQ_LOG_ERROR, std::format("drm: Skipping device {}, couldn't open it or not a KMS device", path ? path : "unknown"));
             udev_device_unref(device);
             continue;
         }
@@ -178,7 +248,8 @@ static std::vector<SP<CSessionDevice>> scanGPUs(SP<CBackend> backend) {
 
         int numBuiltinPanels = gpuNumBuiltinPanels(sessionDevice);
         backend->log(AQ_LOG_TRACE, std::format("drm: Device {} has {} builtin {}", sessionDevice->path, numBuiltinPanels, numBuiltinPanels == 1 ? "panel" : "panels"));
-        if (numBuiltinPanels > maxBuiltinPanels) {
+        // on a tie, the firmware's choice wins
+        if (numBuiltinPanels > maxBuiltinPanels || (numBuiltinPanels > 0 && numBuiltinPanels == maxBuiltinPanels && isBootVGA)) {
             maxBuiltinPanelsGPU = sessionDevice;
             maxBuiltinPanels    = numBuiltinPanels;
         }
@@ -188,38 +259,11 @@ static std::vector<SP<CSessionDevice>> scanGPUs(SP<CBackend> backend) {
 
     std::vector<SP<CSessionDevice>> vecDevices;
 
-    auto                            explicitGpus = getenv("AQ_DRM_DEVICES");
-    if (explicitGpus) {
-        backend->log(AQ_LOG_DEBUG, std::format("drm: Explicit device list {}", explicitGpus));
-        Hyprutils::String::CVarList explicitDevices(explicitGpus, 0, ':', true);
-
-        // Iterate over GPUs and canonicalize the paths
-        for (auto& d : explicitDevices) {
-            std::error_code ec;
-
-            auto            canonicalFilePath = std::filesystem::canonical(d, ec);
-
-            // If there is an error, log and continue.
-            // TODO: Verify that the path is a valid DRM device. (https://gitlab.freedesktop.org/wlroots/wlroots/-/blob/master/backend/session/session.c?ref_type=heads#L369-387)
-            if (ec) {
-                backend->log(AQ_LOG_ERROR, std::format("drm: Failed to canonicalize path {}", d));
-                continue;
-            }
-
-            d = canonicalFilePath.string();
-        }
-
-        for (auto const& d : explicitDevices) {
+    if (const auto EXPLICIT = explicitDRMDevices(backend); EXPLICIT) {
+        for (auto const& d : *EXPLICIT) {
             bool found = false;
             for (auto const& vd : devices) {
-                std::error_code ec;
-                auto            canonicalFilePath = std::filesystem::canonical(vd->path, ec);
-                if (ec) {
-                    backend->log(AQ_LOG_ERROR, std::format("drm: Failed to canonicalize path {}", d));
-                    canonicalFilePath = vd->path;
-                }
-
-                if (canonicalFilePath == d) {
+                if (canonicalDevicePath(backend, vd->path) == d) {
                     vecDevices.emplace_back(vd);
                     found = true;
                     break;
@@ -245,6 +289,11 @@ static std::vector<SP<CSessionDevice>> scanGPUs(SP<CBackend> backend) {
 }
 
 SP<CDRMBackend> Aquamarine::CDRMBackend::fromGpu(std::string path, SP<CBackend> backend, SP<CDRMBackend> primary) {
+    if (const auto EXPLICIT = explicitDRMDevices(backend); EXPLICIT && !std::ranges::contains(*EXPLICIT, canonicalDevicePath(backend, path))) {
+        backend->log(AQ_LOG_DEBUG, std::format("drm: Ignoring new device {}, not in AQ_DRM_DEVICES", path));
+        return nullptr;
+    }
+
     auto gpu = CSessionDevice::openIfKMS(backend->session, path);
     if (!gpu) {
         return nullptr;
@@ -371,9 +420,9 @@ std::vector<SP<CDRMBackend>> Aquamarine::CDRMBackend::attempt(SP<CBackend> backe
 Aquamarine::CDRMBackend::~CDRMBackend() {
     stopCommitThread();
 
-    for (auto& conn : connectors) {
+    // disconnect everything first: a disconnect may restate the other heads, which must still be valid
+    for (auto const& conn : connectors) {
         conn->disconnect();
-        conn.reset();
     }
 
     // Blobs belong to the CRTC, not to a particular connector/output. Drain commits before releasing them.
@@ -393,6 +442,8 @@ Aquamarine::CDRMBackend::~CDRMBackend() {
         if (plane->props.values.color_range)
             forgetDRMPlaneColorRange(*plane);
     }
+
+    connectors.clear();
 
     if (rendererState.allocator)
         rendererState.allocator->destroyBuffers();
@@ -623,6 +674,28 @@ void Aquamarine::CDRMBackend::restoreAfterVT() {
 
     backend->log(AQ_LOG_DEBUG, "drm: Rescanned connectors");
 
+    // fbcon may have rebound connectors while we were away, and restoring CRTCs one by one on top of that fails.
+    // Start from a clean slate then, but only then, as it costs every output an extra modeset.
+    const bool DRIFTED = std::ranges::any_of(connectors, [this](const auto& c) {
+        if (c->tilingRedundant)
+            return false;
+
+        const uint32_t EXPECTED = c->crtc && c->output && c->output->enabledState ? c->crtc->id : 0;
+        const auto     ACTUAL   = kmsCRTCID(gpu->fd, c);
+        return ACTUAL && *ACTUAL != EXPECTED;
+    });
+
+    if (DRIFTED) {
+        const bool LEASED = std::ranges::any_of(connectors, [](const auto& c) { return c->output && c->output->lease; });
+        if (LEASED)
+            backend->log(AQ_LOG_WARNING, "drm: KMS bindings changed while away, but outputs are leased, not resetting");
+        else {
+            backend->log(AQ_LOG_DEBUG, "drm: KMS bindings changed while away, resetting");
+            if (!impl->reset())
+                backend->log(AQ_LOG_ERROR, "drm: failed reset");
+        }
+    }
+
     std::vector<SP<SDRMConnector>> noMode;
 
     for (auto const& c : connectors) {
@@ -651,7 +724,7 @@ void Aquamarine::CDRMBackend::restoreAfterVT() {
         auto& MODE = STATE.customMode ? STATE.customMode : STATE.mode;
 
         if (!MODE) {
-            backend->log(AQ_LOG_WARNING, "drm: Connector {} has output but state has no mode, will send a reset state event later.");
+            backend->log(AQ_LOG_WARNING, std::format("drm: Connector {} has output but state has no mode, will send a reset state event later.", c->szName));
             noMode.emplace_back(c);
             continue;
         }
@@ -688,15 +761,17 @@ void Aquamarine::CDRMBackend::restoreAfterVT() {
         else if (c->crtc->cursor)
             data.cursorFB = c->crtc->cursor->front; // a consumed pending cursor lives on the plane
 
-        if (data.cursorFB && (data.cursorFB->dead || data.cursorFB->buffer->dmabuf().modifier == DRM_FORMAT_MOD_INVALID))
+        if (data.cursorFB && !isUsableCursorFB(data.cursorFB))
             data.cursorFB = nullptr;
 
         backend->log(AQ_LOG_DEBUG,
                      std::format("drm: Restoring crtc {} with clock {} hdisplay {} vdisplay {} vrefresh {}", c->crtc->id, data.modeInfo.clock, data.modeInfo.hdisplay,
                                  data.modeInfo.vdisplay, data.modeInfo.vrefresh));
 
-        if (!impl->commit(c, data))
-            backend->log(AQ_LOG_ERROR, std::format("drm: crtc {} failed restore", c->crtc->id));
+        if (!impl->commit(c, data)) {
+            backend->log(AQ_LOG_ERROR, std::format("drm: crtc {} failed restore, will send a reset state event later", c->crtc->id));
+            noMode.emplace_back(c);
+        }
     }
 
     for (auto const& c : noMode) {
@@ -879,6 +954,14 @@ bool Aquamarine::CDRMBackend::initMgpu() {
     rendererState.renderer = CDRMRenderer::attempt(backend.lock(), gpu->renderNodeFd >= 0 ? gpu->renderNodeFd : gpu->fd);
 
     if (!rendererState.renderer) {
+        if (!primary) {
+            // the primary only uses its renderer as an optional blit helper, don't retry on every commit
+            backend->log(AQ_LOG_WARNING, std::format("drm: initMgpu: no renderer for primary {}, continuing without one", gpu->path));
+            rendererRequired        = false;
+            rendererState.allocator = nullptr;
+            return true;
+        }
+
         backend->log(AQ_LOG_ERROR, "drm: initMgpu: no renderer");
         return false;
     }
@@ -962,6 +1045,11 @@ void Aquamarine::CDRMBackend::buildGlFormats(const std::vector<SGLFormat>& fmts)
     }
 
     glFormats = std::move(result);
+}
+
+// whether KMS still has the connector bound to its CRTC
+static bool kmsHoldsCRTC(int fd, SP<SDRMConnector> conn) {
+    return conn->crtc && kmsCRTCID(fd, conn) == conn->crtc->id;
 }
 
 void Aquamarine::CDRMBackend::recheckCRTCs() {
@@ -1077,8 +1165,14 @@ void Aquamarine::CDRMBackend::recheckCRTCs() {
         if (c->status == DRM_MODE_CONNECTED || c->tilingRedundant)
             continue;
 
-        if (c->crtc)
+        if (c->crtc) {
             backend->log(AQ_LOG_DEBUG, std::format("drm: {} is not connected, clearing stale crtc {}", c->szName, c->crtc->id));
+
+            // without an output nothing else releases it in KMS (e.g. a former redundant tile, or firmware's binding)
+            if (!c->output && sessionActive() && kmsHoldsCRTC(gpu->fd, c) && !c->disableKMS())
+                backend->log(AQ_LOG_ERROR, std::format("drm: Failed to disable stale crtc {} of {} in KMS", c->crtc->id, c->szName));
+        }
+
         c->setCRTC(nullptr);
     }
 
@@ -1136,7 +1230,20 @@ bool Aquamarine::CDRMBackend::registerGPU(SP<CSessionDevice> gpu_, SP<CDRMBacken
     listeners.gpuChange = gpu->events.change.listen([this](const CSessionDevice::SChangeEvent& E) {
         if (E.type == CSessionDevice::AQ_SESSION_EVENT_CHANGE_HOTPLUG) {
             backend->log(AQ_LOG_DEBUG, std::format("drm: Got a hotplug event for {}", gpuName));
-            recheckOutputs();
+
+            // hotplugs come in bursts, recheck once for all of them
+            if (recheckQueued)
+                return;
+
+            recheckQueued = true;
+            backend->addIdleEvent(makeShared<std::function<void()>>([weak = self] {
+                auto b = weak.lock();
+                if (!b)
+                    return;
+
+                b->recheckQueued = false;
+                b->recheckOutputs(true);
+            }));
         } else if (E.type == CSessionDevice::AQ_SESSION_EVENT_CHANGE_LEASE) {
             backend->log(AQ_LOG_DEBUG, std::format("drm: Got a lease event for {}", gpuName));
             scanLeases();
@@ -1202,9 +1309,25 @@ void Aquamarine::CDRMBackend::markRedundantTiles() {
     }
 }
 
-void Aquamarine::CDRMBackend::recheckOutputs() {
+void Aquamarine::CDRMBackend::recheckOutputs(bool checkEDID) {
     scanConnectors();
     markRedundantTiles();
+
+    // some monitors swap their EDID without a disconnect (e.g. when leaving PBP), rebuild those like a replug would
+    if (checkEDID) {
+        for (const auto& conn : connectors) {
+            if (conn->status != DRM_MODE_CONNECTED || !conn->output)
+                continue;
+
+            const auto EDID = readEDID(gpu->fd, conn);
+            if (EDID.empty() || EDID == conn->rawEDID)
+                continue;
+
+            backend->log(AQ_LOG_DEBUG, std::format("drm: Connector {} EDID changed, reconnecting", conn->szName));
+            conn->disconnect();
+            conn->status = DRM_MODE_CONNECTED;
+        }
+    }
 
     // disconnect now to possibly free up crtcs
     for (const auto& conn : connectors) {
@@ -1223,6 +1346,13 @@ void Aquamarine::CDRMBackend::recheckOutputs() {
     recheckCRTCs();
 
     // now that crtcs are assigned, connect outputs
+    connectDeferredOutputs();
+
+    if (!updateSecondaryRendererState())
+        backend->log(AQ_LOG_ERROR, std::format("drm: Failed to update renderer state for {}", gpu->path));
+}
+
+void Aquamarine::CDRMBackend::connectDeferredOutputs() {
     for (const auto& conn : connectors) {
         if (conn->status == DRM_MODE_CONNECTED && !conn->output && !conn->tilingRedundant) {
             if (!conn->crtc) {
@@ -1244,9 +1374,6 @@ void Aquamarine::CDRMBackend::recheckOutputs() {
             drmModeFreeConnector(drmConn);
         }
     }
-
-    if (!updateSecondaryRendererState())
-        backend->log(AQ_LOG_ERROR, std::format("drm: Failed to update renderer state for {}", gpu->path));
 }
 
 void Aquamarine::CDRMBackend::scanConnectors() {
@@ -1287,6 +1414,12 @@ void Aquamarine::CDRMBackend::scanConnectors() {
         } else {
             backend->log(AQ_LOG_DEBUG, std::format("drm: Connector id {} already initialized", connectorID));
             conn = *it;
+
+            // drivers may reroute connectors (e.g. Type-C) to other CRTCs at runtime
+            if (const auto POSSIBLE = drmModeConnectorGetPossibleCrtcs(gpu->fd, drmConn); POSSIBLE && POSSIBLE != conn->possibleCrtcs) {
+                backend->log(AQ_LOG_DEBUG, std::format("drm: Connector {} possible crtcs changed {:#x} -> {:#x}", conn->szName, conn->possibleCrtcs, POSSIBLE));
+                conn->possibleCrtcs = POSSIBLE;
+            }
         }
 
         conn->status = drmConn->connection;
@@ -1583,7 +1716,8 @@ std::vector<SDRMFormat> Aquamarine::CDRMBackend::getRenderFormats() {
         return p->formats;
     }
 
-    return {};
+    // no primary plane (e.g. a GPU without connectors): what we can render is the best we know
+    return glFormats;
 }
 
 std::vector<SDRMFormat> Aquamarine::CDRMBackend::getRenderableFormats() {
@@ -2115,14 +2249,8 @@ void Aquamarine::SDRMConnector::connect(drmModeConnector* connector) {
     if (props.values.max_bpc && !introspectDRMPropRange(backend->gpu->fd, props.values.max_bpc, maxBpcBounds.data(), &maxBpcBounds[1]))
         backend->backend->log(AQ_LOG_ERROR, "drm: Failed to check max_bpc");
 
-    size_t               edidLen  = 0;
-    uint8_t*             edidData = sc<uint8_t*>(getDRMPropBlob(backend->gpu->fd, id, props.values.edid, &edidLen));
-
-    std::vector<uint8_t> edid{edidData, edidData + edidLen};
-    auto                 parsedEDID = parseEDID(edid);
-
-    free(edidData);
-    edid = {};
+    rawEDID         = readEDID(backend->gpu->fd, self.lock());
+    auto parsedEDID = parseEDID(rawEDID);
 
     // TODO: subconnectors
 
@@ -2171,21 +2299,11 @@ void Aquamarine::SDRMConnector::disconnect() {
     // normal output commits reject disconnected connectors, so disable KMS
     // directly before releasing the output and its framebuffer references.
     if (crtc && backend->backend->session && backend->backend->session->active && output->enabledState) {
-        const auto QUEUE_KEY = crtc->id;
-        if (backend->pauseCommitQueue(QUEUE_KEY)) {
-            CScopeGuard             resume([this, QUEUE_KEY] { backend->resumeCommitQueue(QUEUE_KEY); });
-            SDRMConnectorCommitData data = {};
-            data.modeset                 = true;
-            data.blocking                = true;
-            data.committed               = COutputState::AQ_OUTPUT_STATE_ENABLED;
-
-            if (backend->impl->commit(self.lock(), data)) {
-                output->enabledState = false;
-                backend->log(AQ_LOG_DEBUG, std::format("drm: Disabled KMS output {} before disconnect", szName));
-            } else
-                backend->log(AQ_LOG_ERROR, std::format("drm: Failed to disable KMS output {} before disconnect", szName));
+        if (disableKMS()) {
+            output->enabledState = false;
+            backend->log(AQ_LOG_DEBUG, std::format("drm: Disabled KMS output {} before disconnect", szName));
         } else
-            backend->log(AQ_LOG_ERROR, std::format("drm: Failed to pause commit queue for disconnect of {}", szName));
+            backend->log(AQ_LOG_ERROR, std::format("drm: Failed to disable KMS output {} before disconnect", szName));
     }
 
     status             = DRM_MODE_DISCONNECTED;
@@ -2196,6 +2314,25 @@ void Aquamarine::SDRMConnector::disconnect() {
 
     output->events.destroy.emit();
     output.reset();
+}
+
+bool Aquamarine::SDRMConnector::disableKMS() {
+    if (!crtc)
+        return false;
+
+    const auto QUEUE_KEY = crtc->id;
+    if (!backend->pauseCommitQueue(QUEUE_KEY)) {
+        backend->log(AQ_LOG_ERROR, std::format("drm: Failed to pause commit queue to disable {}", szName));
+        return false;
+    }
+
+    CScopeGuard             resume([this, QUEUE_KEY] { backend->resumeCommitQueue(QUEUE_KEY); });
+    SDRMConnectorCommitData data = {};
+    data.modeset                 = true;
+    data.blocking                = true;
+    data.committed               = COutputState::AQ_OUTPUT_STATE_ENABLED;
+
+    return backend->impl->commit(self.lock(), data);
 }
 
 bool Aquamarine::SDRMConnector::commitState(SDRMConnectorCommitData& data) {
@@ -2291,10 +2428,16 @@ void Aquamarine::SDRMConnector::applyCommit(SDRMConnectorCommitData& data) {
             bk->backend->log(AQ_LOG_DEBUG, std::format("drm: Connector {} enabledState changed {} -> {}", szName, wasEnabled, output->enabledState));
             bk->recheckCRTCs();
             auto weak = bk->self;
+            // crtcs were just rechecked, only connect what was waiting on one without re-probing everything
             bk->backend->addIdleEvent(makeShared<std::function<void(void)>>([weak] {
                 auto b = weak.lock();
-                if (b)
-                    b->recheckOutputs();
+                if (!b)
+                    return;
+
+                b->connectDeferredOutputs();
+
+                if (!b->updateSecondaryRendererState())
+                    b->backend->log(AQ_LOG_ERROR, std::format("drm: Failed to update renderer state for {}", b->gpu->path));
             }));
         }
     }
@@ -2502,6 +2645,9 @@ bool Aquamarine::CDRMOutput::prepareAsyncCommitData(const COutputState::CSnapsho
         data.outputState.explicitInFence = mgpuFence.get();
 
         drmFB = CDRMFB::create(NEW_BUFFER, backend, nullptr);
+    } else if (backend->driver == AQ_BACKEND_GPU_DRIVER_EVDI && (backend->cpuCopyFallback || !planeTakesBuffer(connector->crtc->primary, STATE.buffer))) {
+        requiresSync = true;
+        return false;
     } else
         drmFB = CDRMFB::create(STATE.buffer, backend, nullptr);
 
@@ -2521,7 +2667,7 @@ bool Aquamarine::CDRMOutput::prepareAsyncCommitData(const COutputState::CSnapsho
     else if (connector->crtc->cursor)
         data.cursorFB = connector->crtc->cursor->front;
 
-    if (data.cursorFB && (data.cursorFB->dead || data.cursorFB->buffer->dmabuf().modifier == DRM_FORMAT_MOD_INVALID))
+    if (data.cursorFB && !isUsableCursorFB(data.cursorFB))
         data.cursorFB.reset();
 
     const auto MODE = STATE.mode ? STATE.mode : STATE.customMode;
@@ -2756,12 +2902,14 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
         } else {
             const bool EVDI = backend->driver == AQ_BACKEND_GPU_DRIVER_EVDI;
 
-            if (!(EVDI && backend->cpuCopyFallback))
+            // the primary GPU's modifiers (e.g. NVIDIA's block linear) import fine, but the kernel rejects them at commit time
+            const bool CPU_COPY = EVDI && (backend->cpuCopyFallback || !planeTakesBuffer(connector->crtc->primary, STATE.buffer));
+            if (!CPU_COPY)
                 drmFB = CDRMFB::create(STATE.buffer, backend, nullptr); // will return attachment if present
 
             if (!drmFB && EVDI && backend->dumbAllocator) {
                 if (!backend->cpuCopyFallback) {
-                    backend->backend->log(AQ_LOG_DEBUG, std::format("drm: direct KMS import of primary buffer failed on {}, switching to dumb-buffer CPU copy", backend->gpuName));
+                    backend->backend->log(AQ_LOG_DEBUG, std::format("drm: primary buffer can't be scanned out on {}, switching to dumb-buffer CPU copy", backend->gpuName));
                     backend->cpuCopyFallback = true;
                 }
 
@@ -2827,7 +2975,7 @@ bool Aquamarine::CDRMOutput::commitState(bool onlyTest) {
         // fail to be created from gbm
         // TODO: add an API to detect this and request drm_dumb linear buffers. Or do something,
         // idk
-        if (data.cursorFB->dead || data.cursorFB->buffer->dmabuf().modifier == DRM_FORMAT_MOD_INVALID) {
+        if (!isUsableCursorFB(data.cursorFB)) {
             TRACE(backend->backend->log(AQ_LOG_TRACE, "drm: Dropping invalid buffer for cursor plane"));
             data.cursorFB = nullptr;
         }
@@ -2972,35 +3120,52 @@ bool Aquamarine::CDRMOutput::setCursor(SP<IBuffer> buffer, const Vector2D& hotsp
                 mgpu.cursorSwapchain = CSwapchain::create(backend->rendererState.allocator, backend.lock());
             }
 
-            const auto FORMAT = bufferType == eBufferType::BUFFER_TYPE_SHM ? buffer->shm().format : buffer->dmabuf().format;
-            const auto SIZE   = bufferType == eBufferType::BUFFER_TYPE_SHM ? buffer->shm().size : buffer->dmabuf().size;
-
-            auto       OPTIONS = mgpu.cursorSwapchain->currentOptions();
-            OPTIONS.multigpu   = false;
-            OPTIONS.scanout    = true;
-            OPTIONS.cursor     = true;
-            OPTIONS.format     = FORMAT;
-            OPTIONS.size       = SIZE;
-            OPTIONS.length     = 2;
-
-            if (!mgpu.cursorSwapchain->reconfigure(OPTIONS)) {
-                backend->backend->log(AQ_LOG_ERROR, "drm: Backend requires blit, but the mgpu cursorSwapchain failed reconfiguring");
-                return false;
-            }
-
-            auto NEWAQBUF = mgpu.cursorSwapchain->next(nullptr);
-            if (!NEWAQBUF) {
-                backend->backend->log(AQ_LOG_ERROR, "drm: Backend requires blit, but the mgpu cursorSwapchain has no buffer");
-                return false;
-            }
+            const auto                   FORMAT = bufferType == eBufferType::BUFFER_TYPE_SHM ? buffer->shm().format : buffer->dmabuf().format;
+            const auto                   SIZE   = bufferType == eBufferType::BUFFER_TYPE_SHM ? buffer->shm().size : buffer->dmabuf().size;
 
             SP<Aquamarine::CDRMRenderer> primaryRenderer;
             if (backend->primary)
                 primaryRenderer = backend->primary->rendererState.renderer;
-            if (!backend->rendererState.renderer->blit(buffer, NEWAQBUF, primaryRenderer).success) {
-                backend->backend->log(AQ_LOG_ERROR, "drm: Backend requires blit, but cursor blit failed");
-                return false;
+
+            auto blitCursor = [&] -> SP<IBuffer> {
+                auto OPTIONS     = mgpu.cursorSwapchain->currentOptions();
+                OPTIONS.multigpu = false;
+                OPTIONS.scanout  = true;
+                OPTIONS.cursor   = true;
+                OPTIONS.format   = FORMAT;
+                OPTIONS.size     = SIZE;
+                OPTIONS.length   = 2;
+
+                if (!mgpu.cursorSwapchain->reconfigure(OPTIONS)) {
+                    backend->backend->log(AQ_LOG_ERROR, "drm: Backend requires blit, but the mgpu cursorSwapchain failed reconfiguring");
+                    return nullptr;
+                }
+
+                auto buf = mgpu.cursorSwapchain->next(nullptr);
+                if (!buf) {
+                    backend->backend->log(AQ_LOG_ERROR, "drm: Backend requires blit, but the mgpu cursorSwapchain has no buffer");
+                    return nullptr;
+                }
+
+                if (!backend->rendererState.renderer->blit(buffer, buf, primaryRenderer).success) {
+                    backend->backend->log(AQ_LOG_ERROR, "drm: Backend requires blit, but cursor blit failed");
+                    return nullptr;
+                }
+
+                return buf;
+            };
+
+            auto NEWAQBUF = blitCursor();
+
+            // GBM cursor buffers can't take a CPU copy, dumb ones can
+            if (!NEWAQBUF && backend->dumbAllocator && mgpu.cursorSwapchain->getAllocator() != backend->dumbAllocator) {
+                backend->backend->log(AQ_LOG_DEBUG, "drm: cursor blit failed, retrying with a dumb cursor swapchain");
+                mgpu.cursorSwapchain = CSwapchain::create(backend->dumbAllocator, backend.lock());
+                NEWAQBUF             = blitCursor();
             }
+
+            if (!NEWAQBUF)
+                return false;
 
             fb = CDRMFB::create(NEWAQBUF, backend, nullptr); // will return attachment if present
         } else
@@ -3008,6 +3173,12 @@ bool Aquamarine::CDRMOutput::setCursor(SP<IBuffer> buffer, const Vector2D& hotsp
 
         if (!fb) {
             backend->backend->log(AQ_LOG_ERROR, "drm: Cursor buffer failed to import to KMS");
+            return false;
+        }
+
+        // commits would silently drop it, fail now so the consumer can fall back to a software cursor
+        if (!isUsableCursorFB(fb)) {
+            backend->backend->log(AQ_LOG_ERROR, "drm: Cursor buffer can't be scanned out by the cursor plane");
             return false;
         }
 

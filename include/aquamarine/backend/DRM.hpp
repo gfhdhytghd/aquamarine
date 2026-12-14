@@ -362,6 +362,7 @@ namespace Aquamarine {
         bool                                           init(drmModeConnector* connector);
         void                                           connect(drmModeConnector* connector);
         void                                           disconnect();
+        bool                                           disableKMS(); // commits a KMS disable directly, bypassing output commits
         Hyprutils::Memory::CSharedPointer<SDRMCRTC>    getCurrentCRTC(const drmModeConnector* connector);
         drmModeModeInfo*                               getCurrentMode();
         IOutput::SParsedEDID                           parseEDID(std::vector<uint8_t> data);
@@ -386,6 +387,7 @@ namespace Aquamarine {
         int32_t                                        refresh       = 0;
         uint32_t                                       possibleCrtcs = 0;
         std::string                                    make, serial, model;
+        std::vector<uint8_t>                           rawEDID; // as of connecting
         bool                                           canDoVrr = false;
 
         STileInfo                                      tileInfo;
@@ -516,7 +518,8 @@ namespace Aquamarine {
         void     scanConnectors();
         void     scanLeases();
         void     restoreAfterVT();
-        void     recheckOutputs();
+        void     recheckOutputs(bool checkEDID = false);
+        void     connectDeferredOutputs();
         void     recheckCRTCs();
         void     markRedundantTiles();
         void     buildGlFormats(const std::vector<SGLFormat>& fmts);
@@ -557,6 +560,7 @@ namespace Aquamarine {
 
         Hyprutils::Memory::CSharedPointer<CDRMDumbAllocator>          dumbAllocator;
         bool                                                          cpuCopyFallback = false;
+        bool                                                          recheckQueued   = false;
 
         bool                                                          atomic = false;
 

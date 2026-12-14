@@ -85,10 +85,11 @@ bool Aquamarine::CDRMAtomicRequest::restateConnectors(SP<SDRMConnector> self) {
         add(c->crtc->id, c->crtc->props.values.active, 1);
         add(c->id, c->props.values.crtc_id, c->crtc->id);
 
-        // A head that has not scanned out yet has no buffer to restate; its
-        // existing plane state carries over untouched, which is what we want.
-        if (c->crtc->primary && c->crtc->primary->front)
-            planePropsInternal(c->crtc->primary, c->crtc->primary->front, c->crtc->id, {}, c->atomic.colorRange, false);
+        // A head that has not scanned out yet, or whose buffer is gone, has nothing to restate;
+        // its existing plane state carries over untouched, which is what we want.
+        const auto FRONT = c->crtc->primary ? c->crtc->primary->front : nullptr;
+        if (FRONT && !FRONT->dead && !FRONT->buffer.expired())
+            planePropsInternal(c->crtc->primary, FRONT, c->crtc->id, {}, c->atomic.colorRange, false);
 
         any = true;
     }
@@ -151,6 +152,13 @@ void Aquamarine::CDRMAtomicRequest::planePropsInternal(const SP<SDRMPlane>& plan
         return;
     }
 
+    const auto BUFFER = fb->buffer.lock();
+    if (!BUFFER) {
+        backend->log(AQ_LOG_ERROR, std::format("atomic planeProps: buffer for plane {} is gone", plane->id));
+        failed = true;
+        return;
+    }
+
     TRACE(backend->log(AQ_LOG_TRACE,
                        std::format("atomic planeProps: prop blobs: src_x {}, src_y {}, src_w {}, src_h {}, crtc_w {}, crtc_h {}, fb_id {}, crtc_id {}", plane->props.values.src_x,
                                    plane->props.values.src_y, plane->props.values.src_w, plane->props.values.src_h, plane->props.values.crtc_w, plane->props.values.crtc_h,
@@ -159,10 +167,10 @@ void Aquamarine::CDRMAtomicRequest::planePropsInternal(const SP<SDRMPlane>& plan
     // src_ are 16.16 fixed point (lol)
     add(plane->id, plane->props.values.src_x, 0);
     add(plane->id, plane->props.values.src_y, 0);
-    add(plane->id, plane->props.values.src_w, ((uint64_t)fb->buffer->size.x) << 16);
-    add(plane->id, plane->props.values.src_h, ((uint64_t)fb->buffer->size.y) << 16);
-    add(plane->id, plane->props.values.crtc_w, (uint32_t)fb->buffer->size.x);
-    add(plane->id, plane->props.values.crtc_h, (uint32_t)fb->buffer->size.y);
+    add(plane->id, plane->props.values.src_w, sc<uint64_t>(BUFFER->size.x) << 16U);
+    add(plane->id, plane->props.values.src_h, sc<uint64_t>(BUFFER->size.y) << 16U);
+    add(plane->id, plane->props.values.crtc_w, sc<uint32_t>(BUFFER->size.x));
+    add(plane->id, plane->props.values.crtc_h, sc<uint32_t>(BUFFER->size.y));
     add(plane->id, plane->props.values.fb_id, fb->id);
     add(plane->id, plane->props.values.crtc_id, crtc);
 
@@ -244,11 +252,22 @@ void Aquamarine::CDRMAtomicRequest::addConnectorInternal(Hyprutils::Memory::CSha
             // max_bpc should not follow the scanout buffer format, and should instead always follow what we set in monitor specific configs.
             // even when in DS, we should not change the max_bpc to 8, as this will cause a modeset / flicker when going in / out of DS.
             const uint64_t WANTED = STATE.maxBpc ? STATE.maxBpc : connector->maxBpcBounds.at(1);
-            const uint64_t cap    = std::clamp<uint64_t>(WANTED, connector->maxBpcBounds.at(0), connector->maxBpcBounds.at(1));
+            newMaxBpc             = std::clamp<uint64_t>(WANTED, connector->maxBpcBounds.at(0), connector->maxBpcBounds.at(1));
+
+            // max_bpc is only an upper bound, and lowering it forces a full modeset on some drivers (i915).
+            // Without a mode change, keep a higher value already in place, e.g. the firmware's on takeover.
+            if (!modeDiffers) {
+                uint64_t current = connector->atomic.maxBpc;
+                if (!connector->atomic.propsCached && !getDRMProp(connector->backend->gpu->fd, connector->id, connector->props.values.max_bpc, &current))
+                    current = 0;
+
+                if (current > newMaxBpc && current <= connector->maxBpcBounds.at(1))
+                    newMaxBpc = current;
+            }
+
             // Cache the rejected request on fallback. The applied cap remains unknown.
-            newMaxBpc = cap;
-            if (!omitMaxBpc && (data.modeset || cap != connector->atomic.maxBpc || (!connector->atomic.propsCached && !connector->maxBpcFailed))) {
-                add(connector->id, connector->props.values.max_bpc, cap);
+            if (!omitMaxBpc && (data.modeset || newMaxBpc != connector->atomic.maxBpc || (!connector->atomic.propsCached && !connector->maxBpcFailed))) {
+                add(connector->id, connector->props.values.max_bpc, newMaxBpc);
                 maxBpcEmitted = true;
             }
         }
