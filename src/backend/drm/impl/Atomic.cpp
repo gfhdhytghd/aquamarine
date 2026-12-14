@@ -257,8 +257,10 @@ void Aquamarine::CDRMAtomicRequest::addConnectorInternal(Hyprutils::Memory::CSha
             // max_bpc is only an upper bound, and lowering it forces a full modeset on some drivers (i915).
             // Without a mode change, keep a higher value already in place, e.g. the firmware's on takeover.
             if (!modeDiffers) {
+                // After a max_bpc fallback the cached value is the rejected request, not the applied one.
                 uint64_t current = connector->atomic.maxBpc;
-                if (!connector->atomic.propsCached && !getDRMProp(connector->backend->gpu->fd, connector->id, connector->props.values.max_bpc, &current))
+                if ((!connector->atomic.propsCached || connector->maxBpcFailed) &&
+                    !getDRMProp(connector->backend->gpu->fd, connector->id, connector->props.values.max_bpc, &current))
                     current = 0;
 
                 if (current > newMaxBpc && current <= connector->maxBpcBounds.at(1))
