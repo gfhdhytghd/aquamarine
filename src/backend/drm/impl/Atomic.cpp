@@ -640,12 +640,30 @@ bool Aquamarine::CDRMAtomicImpl::commit(Hyprutils::Memory::CSharedPointer<SDRMCo
 
     // Only this request retries without max_bpc. A new modeset or cap can try it again.
     // Keep the candidate blobs alive for the retry and only apply the final result.
-    const bool omitMaxBpc = !ok && data.atomic.maxBpcEmitted && !request.failed;
+    const bool omitMaxBpc    = !ok && data.atomic.maxBpcEmitted && !request.failed;
+    bool       maxBpcOmitted = false; // whether the accepted request went without max_bpc
     if (omitMaxBpc) {
         connector->backend->backend->log(AQ_LOG_WARNING, "drm: atomic commit failed with max_bpc set, retrying without max_bpc");
+        const auto        stagedAtomic = data.atomic;
         CDRMAtomicRequest withoutCap(backend);
         withoutCap.addConnectorInternal(connector, data, true);
-        ok = withoutCap.commit(flags);
+        ok            = withoutCap.commit(flags);
+        maxBpcOmitted = ok;
+        if (!ok)
+            data.atomic = stagedAtomic; // the next retry resubmits the original request
+    }
+
+    // If a modeset failed with PAGE_FLIP_EVENT, retry without PAGE_FLIP_EVENT.
+    // Some drivers (notably nvidia-drm) reject atomic modeset commits requesting
+    // a page-flip completion event when an earlier flip is still pending in the kernel.
+    // Make the retry (and any subsequent all-head retry) blocking so the modeset has
+    // completed before commitState() reports presentation without a flip event.
+    if (!ok && data.modeset && (flags & DRM_MODE_PAGE_FLIP_EVENT)) {
+        backend->log(AQ_LOG_DEBUG, "atomic drm: modeset with PAGE_FLIP_EVENT failed, retrying without PAGE_FLIP_EVENT");
+        flags &= ~(DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK);
+        data.flags &= ~DRM_MODE_PAGE_FLIP_EVENT;
+        data.blocking = true;
+        ok            = request.commit(flags);
     }
 
     // A modeset the driver rejects may still be reachable if every head is
@@ -656,7 +674,8 @@ bool Aquamarine::CDRMAtomicImpl::commit(Hyprutils::Memory::CSharedPointer<SDRMCo
         CDRMAtomicRequest retry(backend);
         retry.addConnectorInternal(connector, data, omitMaxBpc);
         if (retry.restateConnectors(connector)) {
-            ok = retry.commit(flags);
+            ok            = retry.commit(flags);
+            maxBpcOmitted = ok && omitMaxBpc;
             if (ok)
                 backend->log(AQ_LOG_DEBUG,
                              std::format("atomic drm: {} modeset only passed with every head restated; the driver would not "
@@ -668,7 +687,7 @@ bool Aquamarine::CDRMAtomicImpl::commit(Hyprutils::Memory::CSharedPointer<SDRMCo
     // All attempts share the candidate blobs and the same connector.
     if (ok) {
         request.apply(data);
-        if (!data.test && omitMaxBpc)
+        if (!data.test && maxBpcOmitted)
             connector->maxBpcFailed = true;
     } else
         request.rollback(data);

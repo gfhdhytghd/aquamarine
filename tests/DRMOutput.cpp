@@ -35,8 +35,9 @@ struct SSubmission {
 static std::map<drmModeAtomicReq*, TProperties> pendingProperties;
 static std::vector<SSubmission>                 submissions;
 static std::optional<uint64_t>                  rejectedCap;
-static size_t                                   rejectedBlobSize = 0;
-static size_t                                   gammaWrites      = 0;
+static bool                                     rejectModesetEvents = false;
+static size_t                                   rejectedBlobSize    = 0;
+static size_t                                   gammaWrites         = 0;
 
 extern "C" int                                  libseat_open_device(libseat*, const char*, int*) {
     return -1;
@@ -86,17 +87,30 @@ extern "C" drmModeCrtcPtr drmModeGetCrtc(int, uint32_t) {
     return nullptr;
 }
 
+// Requests can be resubmitted, so their properties live until the request is freed.
+extern "C" drmModeAtomicReqPtr drmModeAtomicAlloc() {
+    return reinterpret_cast<drmModeAtomicReqPtr>(new char);
+}
+
+extern "C" void drmModeAtomicFree(drmModeAtomicReqPtr req) {
+    pendingProperties.erase(req);
+    delete reinterpret_cast<char*>(req);
+}
+
 extern "C" int drmModeAtomicAddProperty(drmModeAtomicReq* req, uint32_t, uint32_t prop, uint64_t value) {
     pendingProperties[req][prop] = value;
     return 0;
 }
 
 extern "C" int drmModeAtomicCommit(int, drmModeAtomicReq* req, uint32_t flags, void*) {
-    submissions.push_back({.properties = std::move(pendingProperties[req]), .flags = flags});
-    pendingProperties.erase(req);
+    submissions.push_back({.properties = pendingProperties[req], .flags = flags});
     if (rejectedCap && submissions.back().value(MAX_BPC) == rejectedCap) {
         errno = EINVAL;
         return -EINVAL;
+    }
+    if (rejectModesetEvents && (flags & DRM_MODE_ATOMIC_ALLOW_MODESET) && (flags & DRM_MODE_PAGE_FLIP_EVENT)) {
+        errno = EBUSY;
+        return -EBUSY;
     }
     return 0;
 }
@@ -402,6 +416,63 @@ static int testSteadyFlips() {
     return ret;
 }
 
+// A modeset that supersedes an in-flight flip must not request a flip event.
+static int testSupersedingModeset() {
+    int         ret = 0;
+    SMockDRM    mock;
+    const auto& conn   = mock.connector;
+    const auto& output = conn->output;
+    output->state->setBuffer(makeShared<CMockBuffer>());
+    EXPECT(output->commit(), true);
+    EXPECT(conn->sched.frameInFlight(), true);
+
+    size_t     presents = 0;
+    const auto listener = output->events.present.listen([&](const IOutput::SPresentEvent&) { ++presents; });
+    const auto buffer   = makeShared<CMockBuffer>();
+    output->state->setMode(output->modes.front());
+    output->state->setBuffer(buffer);
+    submissions.clear();
+    EXPECT(output->commit(), true);
+    EXPECT(submissions.size(), 1U);
+    if (submissions.size() != 1)
+        return 1;
+    EXPECT(bool(submissions.back().flags & DRM_MODE_ATOMIC_ALLOW_MODESET), true);
+    EXPECT(bool(submissions.back().flags & (DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK)), false);
+    EXPECT(presents, 1U);
+    EXPECT(conn->sched.frameInFlight(), false);
+    EXPECT(conn->sched.frameScheduled(), true);
+    EXPECT(conn->crtc->primary->front && conn->crtc->primary->front->buffer.get() == buffer.get(), true);
+    return ret;
+}
+
+// A driver that rejects flip events on modesets must not be mistaken for one that rejects max_bpc.
+static int testModesetEventFallback() {
+    int         ret = 0;
+    SMockDRM    mock;
+    const auto& conn           = mock.connector;
+    const auto& output         = conn->output;
+    conn->props.values.max_bpc = MAX_BPC;
+    conn->maxBpcBounds         = {8, 12};
+    size_t     presents        = 0;
+    const auto listener        = output->events.present.listen([&](const IOutput::SPresentEvent&) { ++presents; });
+    output->state->setBuffer(makeShared<CMockBuffer>());
+    submissions.clear();
+    rejectModesetEvents = true;
+    EXPECT(output->commit(), true);
+    rejectModesetEvents = false;
+
+    EXPECT(submissions.size(), 3U);
+    if (submissions.size() != 3)
+        return 1;
+    EXPECT(submissions.back().value(MAX_BPC).value_or(0), 12U);
+    EXPECT(bool(submissions.back().flags & (DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK)), false);
+    EXPECT(conn->maxBpcFailed, false);
+    EXPECT(conn->atomic.maxBpc, 12U);
+    EXPECT(conn->sched.frameInFlight(), false);
+    EXPECT(presents, 1U);
+    return ret;
+}
+
 static int testZeroSizeLegacyGamma() {
     int      ret = 0;
     SMockDRM mock;
@@ -418,5 +489,5 @@ static int testZeroSizeLegacyGamma() {
 }
 
 int main() {
-    return testMaxBpcFallback() | testColorRange() | testColorReplay() | testSteadyFlips() | testZeroSizeLegacyGamma();
+    return testMaxBpcFallback() | testColorRange() | testColorReplay() | testSteadyFlips() | testSupersedingModeset() | testModesetEventFallback() | testZeroSizeLegacyGamma();
 }
